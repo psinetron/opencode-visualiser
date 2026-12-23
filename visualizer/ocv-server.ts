@@ -8,14 +8,15 @@ const SERVER_PORT = 5173
 
 interface PluginClient {
   instanceId: string
-  ws: WebSocket
+  ws: Bun.ServerWebSocket<undefined>
   cwd: string
   skin: string
+  state?: Record<string, unknown>
   connectedAt: number
 }
 
 interface FrontendClient {
-  ws: WebSocket
+  ws: Bun.ServerWebSocket<undefined>
 }
 
 const pluginClients = new Map<string, PluginClient>()
@@ -50,6 +51,10 @@ function openBrowser() {
   const os = platform()
 
   setTimeout(() => {
+    if (pluginClients.size === 0) {
+      browserLaunched = false
+      return
+    }
     if (frontendClients.size > 0) {
       serverLog("[ocv-server] Frontend already connected, skipping browser launch")
       return
@@ -78,7 +83,7 @@ function openBrowser() {
 }
 
 let shutdownTimer: ReturnType<typeof setTimeout> | null = null
-let server: ReturnType<typeof Bun.serve> | null = null
+let server: Bun.Server<undefined> | null = null
 
 function resetShutdownTimer() {
   if (shutdownTimer) clearTimeout(shutdownTimer)
@@ -100,7 +105,7 @@ const VISUALIZER_DIR = join(import.meta.dir)
 export function startServer(): boolean {
   if (server) return true
   try {
-    server = Bun.serve({
+    server = Bun.serve<undefined>({
       port: SERVER_PORT,
       hostname: "127.0.0.1",
       async fetch(req) {
@@ -152,10 +157,20 @@ export function startServer(): boolean {
                 skin: c.skin,
               }))
               ws.send(JSON.stringify({ type: "state.sync", instances }))
+              // Browser startup and sprite loading can finish after the first busy event.
+              for (const { instanceId, state } of pluginClients.values()) {
+                if (state) ws.send(JSON.stringify({ type: "instance.event", instanceId, event: state }))
+              }
               break
             }
             case "event": {
-              broadcast({ type: "instance.event", instanceId: data.instanceId, event: data.event })
+              const client = pluginClients.get(data.instanceId as string)
+              if (!client || client.ws !== ws) return
+              const event = data.event as Record<string, unknown>
+              if (event?.type === "session.status" || event?.type === "session.idle" || event?.type === "session.error") {
+                client.state = event
+              }
+              broadcast({ type: "instance.event", instanceId: client.instanceId, event })
               break
             }
           }
@@ -179,6 +194,8 @@ export function startServer(): boolean {
       },
     })
 
+    // Setup can be cancelled before the first WebSocket registers.
+    if (!isStandalone) resetShutdownTimer()
     serverLog(`[ocv-server] Listening on http://localhost:${SERVER_PORT}`)
     return true
   } catch (e) {
