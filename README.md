@@ -27,7 +27,7 @@
 
 ## 🚀 Installation
 
-Version 1.1.0 supports OpenCode 1.x (1.16+) and 2.x. Earlier releases of the visualizer only support OpenCode 1.x. OpenCode bundles the runtime needed to run the plugin.
+Version 1.1.0 and later support OpenCode 1.x (1.16+) and 2.x. Earlier releases of the visualizer only support OpenCode 1.x. OpenCode bundles the runtime needed to run the plugin.
 
 ### OpenCode 2.x
 
@@ -63,7 +63,7 @@ For the optional `/visualizer` command on 1.x, also enable the package in the `p
 
 Restart OpenCode. The visualizer opens a browser window automatically. Type `/visualizer` to see the current URL. The command reports when no server is running.
 
-### Port selection
+### Port selection (1.2.0 and later)
 
 The plugin looks for an existing visualizer on `127.0.0.1` before starting one. By default it checks ports `5173` through `5192`. If another app uses port `5173`, the visualizer tries the next available port. An existing visualizer takes priority even when an earlier port becomes free.
 
@@ -72,6 +72,10 @@ To change the starting port, set `OPENCODE_VISUALIZER_PORT` to an integer from `
 ```sh
 OPENCODE_VISUALIZER_PORT=6200 opencode
 ```
+
+If the range is full, free a port or choose another range. The plugin retries up to five times with increasing delays. After that, restart OpenCode. Invalid port settings require correction and a restart. See `.opencode/ocv-debug.log` for details.
+
+When upgrading from 1.1.0, restart all OpenCode processes. Older servers lack the discovery endpoint and may keep a separate office on port 5173.
 
 Each plugin instance has a character. When the host exits, a surviving instance takes over and the office reconnects. See [SECURITY.md](https://github.com/psinetron/opencode-visualiser/blob/main/SECURITY.md) for the local data the plugin shares.
 
