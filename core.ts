@@ -6,14 +6,13 @@
 import { join } from "path"
 import { readFileSync, writeFileSync, mkdirSync, appendFileSync } from "fs"
 
-export const SERVER_PORT = 5173
 export const AVAILABLE_SKINS = ["person1", "person2", "person3", "person4", "person5"]
 
 export interface VisualizerOptions {
   /** Project directory; used for `.opencode/viz-skin.json`, `.opencode/ocv-debug.log` and the registered `cwd`. */
   directory: string
-  /** Starts the in-process visualizer server. Returns false when the port is taken (another instance leads). */
-  startServer: () => boolean
+  /** Find or start the shared server, preferring the last connection's port on takeover. */
+  startServer: (previousPort?: number) => Promise<number>
 }
 
 export interface Visualizer {
@@ -53,6 +52,8 @@ export function startVisualizer({ directory, startServer }: VisualizerOptions): 
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let connectTimeout: ReturnType<typeof setTimeout> | undefined
   let lastState: string | undefined
+  let previousPort: number | undefined
+  let retries = 0
 
   const log = (msg: string) => {
     try {
@@ -63,7 +64,12 @@ export function startVisualizer({ directory, startServer }: VisualizerOptions): 
   // A single retry path covers both failed handshakes and leader changes.
   function retry() {
     if (disposed || reconnectTimer) return
-    reconnectTimer = setTimeout(connect, 1000 + Math.floor(Math.random() * 500))
+    if (retries >= 5) {
+      log("[plugin] Retry limit reached. Check the port range and restart OpenCode.")
+      return
+    }
+    const delay = 1000 * 2 ** retries++ + Math.floor(Math.random() * 500)
+    reconnectTimer = setTimeout(connect, delay)
   }
 
   function disconnect() {
@@ -83,18 +89,23 @@ export function startVisualizer({ directory, startServer }: VisualizerOptions): 
     }
   }
 
-  function connect() {
+  async function connect() {
     reconnectTimer = undefined
     if (disposed) return
+    let port: number
     try {
-      if (startServer()) log(`[plugin] Server running on port ${SERVER_PORT}`)
+      port = await startServer(previousPort)
     } catch (e) {
+      if (disposed) return
       log(`[plugin] Failed to start server: ${e}`)
+      if (!(e instanceof RangeError)) retry()
+      return
     }
+    if (disposed) return
 
     let current: WebSocket
     try {
-      current = new WebSocket(`ws://localhost:${SERVER_PORT}`)
+      current = new WebSocket(`ws://127.0.0.1:${port}`)
     } catch {
       retry()
       return
@@ -112,13 +123,15 @@ export function startVisualizer({ directory, startServer }: VisualizerOptions): 
     current.onopen = () => {
       if (current !== socket) return
       clearTimeout(connectTimeout)
+      previousPort = port
+      retries = 0
       send(JSON.stringify({ type: "register", instanceId, cwd: directory, skin }))
       if (lastState) send(lastState)
-      log("[plugin] Connected to server")
+      if (socket === current) log(`[plugin] Connected to server on port ${port}`)
     }
   }
 
-  connect()
+  void connect()
   return {
     sendEvent(eventType, payload = {}) {
       if (disposed) return

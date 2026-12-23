@@ -4,7 +4,7 @@
 //   - OpenCode 2.x reads `id` + `setup(api)`  (V2 TUI plugin API)
 //   - OpenCode 1.x calls `tui(api)`           (V1 TUI plugin API, module form: { tui })
 // Both adapters register the same `/visualizer` command on the shared URL.
-const VISUALIZER_URL = "http://localhost:5173"
+import { discoverServer, visualizerUrl } from "./visualizer/discovery"
 
 const COMMAND_ID = "ocv.visualizer"
 const COMMAND_TITLE = "Visualizer: show URL"
@@ -14,6 +14,17 @@ const COMMAND_SLASH = "visualizer"
 interface ToastOptions {
   message: string
   variant?: "info" | "success" | "warning" | "error"
+}
+
+async function showUrl(toast: (options: ToastOptions) => void) {
+  try {
+    const port = await discoverServer()
+    toast(port === null
+      ? { message: "Visualizer is not running. Check the server plugin and port range.", variant: "warning" }
+      : { message: `Visualizer: ${visualizerUrl(port)}`, variant: "info" })
+  } catch (error) {
+    toast({ message: String(error), variant: "error" })
+  }
 }
 
 // Structural subset of the OpenCode 2.x TUI plugin context (`@opencode/plugin/tui`) that this
@@ -75,11 +86,7 @@ const v2: V2Definition = {
           title: COMMAND_TITLE,
           description: COMMAND_DESCRIPTION,
           slash: { name: COMMAND_SLASH },
-          run: () =>
-            api.ui.toast.show({
-              message: `Visualizer: ${VISUALIZER_URL}`,
-              variant: "info",
-            }),
+          run: () => showUrl(options => api.ui.toast.show(options)),
         },
       ],
     }))
@@ -89,7 +96,7 @@ const v2: V2Definition = {
 // ─── OpenCode 1.x ───────────────────────────────────────────────────
 
 const TuiVisualizerPlugin: V1TuiPlugin = async (api) => {
-  const show = () => api.ui.toast({ message: `Visualizer: ${VISUALIZER_URL}`, variant: "info" })
+  const show = () => showUrl(options => api.ui.toast(options))
   if (api.keymap?.registerLayer) {
     api.keymap.registerLayer({
       commands: [{

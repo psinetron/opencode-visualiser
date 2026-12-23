@@ -1,4 +1,5 @@
 // Runs in a separate process from bun test so the real server and WebSocket are used.
+import { reservePorts } from "../test/ports"
 import assert from "node:assert/strict"
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -17,7 +18,10 @@ interface ServerMessage {
 }
 const messages: ServerMessage[] = []
 let frontend: WebSocket | undefined
-let leader: ReturnType<typeof Bun.spawn> | undefined
+const range = reservePorts()
+const port = range.base + 1
+process.env.OPENCODE_VISUALIZER_PORT = String(range.base)
+const leaders: ReturnType<typeof Bun.spawn>[] = []
 
 async function until(ready: () => boolean, description: string) {
   const end = Date.now() + 5000
@@ -29,7 +33,7 @@ async function until(ready: () => boolean, description: string) {
 
 async function connect() {
   messages.length = 0
-  const ws = new WebSocket("ws://127.0.0.1:5173")
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`)
   frontend = ws
   ws.onopen = () => ws.send(JSON.stringify({ type: "frontend.register" }))
   ws.onmessage = ({ data }) => messages.push(JSON.parse(data))
@@ -46,11 +50,21 @@ async function smoke() {
   assert.equal(server.id, tui.id)
   for (const fn of [server.setup, server.server, tui.setup, tui.tui]) assert.equal(typeof fn, "function")
 
-  // A standalone leader must bind successfully before we send any events to this port.
-  const owner = Bun.spawn([process.execPath, join(pkg, "visualizer/ocv-server.ts")], { stdout: "pipe", stderr: "inherit" })
-  leader = owner
-  const first = await owner.stdout.getReader().read()
-  assert.match(new TextDecoder().decode(first.value), /Listening on/, "Close any visualizer using port 5173 first")
+  // Both processes should agree on a single leader despite a busy starting port.
+  range.servers[1].stop(true)
+  range.servers[2].stop(true)
+  const launches = await Promise.all([0, 1].map(async () => {
+    const child = Bun.spawn([process.execPath, join(pkg, "visualizer/ocv-server.ts")], { env: { ...process.env }, stdout: "pipe", stderr: "inherit" })
+    leaders.push(child)
+    const first = await child.stdout.getReader().read()
+    return { child, message: new TextDecoder().decode(first.value).trim() }
+  }))
+  const url = `http://127.0.0.1:${port}`
+  const owner = launches.find(l => l.message.endsWith("Listening on " + url))?.child
+  const follower = launches.find(l => l.message.endsWith("Reusing " + url))?.child
+  assert.ok(owner && follower, launches.map(l => l.message).join(", "))
+  assert.equal(await follower.exited, 0)
+  range.servers[0].stop(true)
   await connect()
   assert.equal(messages[0].instances?.length, 0)
   const projects = ["a", "b"].map(name => {
@@ -80,7 +94,7 @@ async function smoke() {
     assert.deepEqual(messages[0].instances?.map(m => m.instanceId), [id])
     await a.event({ event: { type: "session.idle", properties: {} } })
     await until(() => messages.some(m => m.event?.type === "session.idle"), "idle")
-    const html = await fetch("http://127.0.0.1:5173/")
+    const html = await fetch(`http://127.0.0.1:${port}/`)
     assert.ok(html.ok && (await html.text()).includes('<canvas id="canvas"'))
     await a.dispose()
     await until(() => messages.some(m => m.type === "instance.removed" && m.instanceId === id), "last unload")
@@ -98,7 +112,11 @@ try {
   process.exitCode = 1
 } finally {
   frontend?.close()
-  if (leader && leader.exitCode === null && !leader.killed) leader.kill()
+  for (const leader of leaders) {
+    if (leader.exitCode === null && !leader.killed) leader.kill()
+    await leader.exited
+  }
+  range.stop()
   rmSync(root, { recursive: true, force: true })
 }
 // The in-process leader otherwise stays alive for the five-minute idle timeout.

@@ -61,7 +61,17 @@ For the optional `/visualizer` command on 1.x, also enable the package in the `p
 
 ### After installation
 
-Restart OpenCode. One instance hosts the visualizer on [localhost:5173](http://localhost:5173). The plugin opens a browser window automatically. Type `/visualizer` in the TUI to show the URL. Keep port 5173 available for the visualizer.
+Restart OpenCode. The visualizer opens a browser window automatically. Type `/visualizer` to see the current URL. The command reports when no server is running.
+
+### Port selection
+
+The plugin looks for an existing visualizer on `127.0.0.1` before starting one. By default it checks ports `5173` through `5192`. If another app uses port `5173`, the visualizer tries the next available port. An existing visualizer takes priority even when an earlier port becomes free.
+
+To change the starting port, set `OPENCODE_VISUALIZER_PORT` to an integer from `1` to `65535` before launching OpenCode. The search covers up to 20 consecutive ports and stops at 65535. Use the same setting in every OpenCode process that should share an office.
+
+```sh
+OPENCODE_VISUALIZER_PORT=6200 opencode
+```
 
 Each plugin instance has a character. When the host exits, a surviving instance takes over and the office reconnects. See [SECURITY.md](https://github.com/psinetron/opencode-visualiser/blob/main/SECURITY.md) for the local data the plugin shares.
 
@@ -135,7 +145,7 @@ To test the TUI locally on 1.x, set `"plugin": ["/path/to/opencode-visualiser/tu
 
 ### Checks
 
-Use Node.js 24 with npm and a local installation of Bun. The smoke test needs `tar` and an unused loopback port 5173.
+Use Node.js 24 with npm and a local installation of Bun. The smoke test needs `tar`. Network tests reserve their own local port range.
 
 ```sh
 npm ci --ignore-scripts
@@ -144,6 +154,6 @@ npm test
 npm run test:smoke
 ```
 
-The smoke test packs the npm archive and loads both entrypoints from it. It checks two clients, a late frontend connection, host failover and cleanup. The unit tests cover both API adapters and the character state transitions.
+The smoke test packs the npm archive and loads both entrypoints from it. It checks simultaneous startup, port conflicts, two clients, a late frontend connection, host failover and cleanup. The unit tests cover both API adapters and the character state transitions.
 
 See the [OpenCode migration guide](https://opencode.ai/docs/build/plugins/migrate-v1) for the plugin APIs and [CHANGELOG.md](https://github.com/psinetron/opencode-visualiser/blob/main/CHANGELOG.md) for release notes.
