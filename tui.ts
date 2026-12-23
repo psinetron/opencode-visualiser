@@ -20,6 +20,7 @@ interface ToastOptions {
 // plugin uses. Declared locally so the V2 SDK (and its dependency tree) is not needed to build
 // or test this package.
 interface V2KeymapCommand {
+  palette: true
   id?: string
   title?: string
   description?: string
@@ -28,7 +29,7 @@ interface V2KeymapCommand {
 }
 
 interface V2Context {
-  keymap: { layer(factory: () => { commands?: readonly V2KeymapCommand[] }): void }
+  keymap: { layer(factory: () => { mode: "global"; commands: readonly V2KeymapCommand[] }): void }
   ui: { toast: { show(options: ToastOptions): void } }
 }
 
@@ -47,7 +48,13 @@ interface V1Command {
 }
 
 interface V1Context {
-  command: { register(cb: () => V1Command[]): () => void }
+  keymap?: {
+    registerLayer(layer: {
+      commands: { namespace: string; name: string; title: string; desc: string; slashName: string; run: () => void }[]
+      bindings: never[]
+    }): () => void
+  }
+  command?: { register(cb: () => V1Command[]): () => void }
   ui: { toast(input: ToastOptions): void }
 }
 
@@ -59,9 +66,12 @@ const v2: V2Definition = {
   id: "psinetron-opencode-visualizer",
   async setup(api) {
     api.keymap.layer(() => ({
+      // Slash completion runs while the prompt owns the keyboard.
+      mode: "global",
       commands: [
         {
           id: COMMAND_ID,
+          palette: true,
           title: COMMAND_TITLE,
           description: COMMAND_DESCRIPTION,
           slash: { name: COMMAND_SLASH },
@@ -79,19 +89,28 @@ const v2: V2Definition = {
 // ─── OpenCode 1.x ───────────────────────────────────────────────────
 
 const TuiVisualizerPlugin: V1TuiPlugin = async (api) => {
-  api.command.register(() => [
-    {
+  const show = () => api.ui.toast({ message: `Visualizer: ${VISUALIZER_URL}`, variant: "info" })
+  if (api.keymap?.registerLayer) {
+    api.keymap.registerLayer({
+      commands: [{
+        namespace: "palette",
+        name: COMMAND_ID,
+        title: COMMAND_TITLE,
+        desc: COMMAND_DESCRIPTION,
+        slashName: COMMAND_SLASH,
+        run: show,
+      }],
+      bindings: [],
+    })
+  } else {
+    api.command?.register(() => [{
       title: COMMAND_TITLE,
       value: COMMAND_SLASH,
       description: COMMAND_DESCRIPTION,
       slash: { name: COMMAND_SLASH },
-      onSelect: () =>
-        api.ui.toast({
-          message: `Visualizer: ${VISUALIZER_URL}`,
-          variant: "info",
-        }),
-    },
-  ])
+      onSelect: show,
+    }])
+  }
 }
 
 export { TuiVisualizerPlugin }

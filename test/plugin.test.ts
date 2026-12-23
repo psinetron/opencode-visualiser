@@ -23,6 +23,22 @@ describe("default export shape", () => {
 })
 
 describe("V2 adapter", () => {
+  test.each(["execute.before", "execute.after"])("cleans up when %s registration fails", async (failedHook) => {
+    let signal: AbortSignal | undefined
+    const failure = new Error("hook failed")
+    const setup = plugin.setup({
+      location: { directory: tempDir() },
+      event: { subscribe(options) {
+        signal = options?.signal
+        return (async function* () {})()
+      } },
+      tool: { hook: async (name) => { if (name === failedHook) throw failure } },
+    })
+    await expect(setup).rejects.toBe(failure)
+    expect(signal?.aborted).toBe(true)
+    expect(FakeWebSocket.instances[0].closed).toBe(true)
+  })
+
   test("translates events and tool hooks, and cleans up on unload", async () => {
     const hooks: Record<string, (e: any) => void> = {}
     let signal!: AbortSignal
@@ -53,7 +69,7 @@ describe("V2 adapter", () => {
     expect(eventsSent()).toEqual([
       { type: "session.status", status: { type: "busy" } },
       { type: "session.idle" },
-      { type: "session.error" },
+      { type: "session.error", terminal: true },
       { type: "tool.execute.before", tool: "read" },
       { type: "tool.execute.after", tool: "read" },
     ])
@@ -65,6 +81,16 @@ describe("V2 adapter", () => {
 })
 
 describe("V1 adapter", () => {
+  test("unloading and reloading leaves only the new instance connected", async () => {
+    const input = { directory: tempDir() } as Parameters<typeof plugin.server>[0]
+    const first = await plugin.server(input)
+    await first.dispose?.()
+    const second = await plugin.server(input)
+    await tick()
+    expect(FakeWebSocket.instances.map(w => w.closed)).toEqual([true, false])
+    await second.dispose?.()
+  })
+
   test("forwards whitelisted events with their properties and tool hooks", async () => {
     const dir = tempDir()
     const hooks: any = await (plugin.server as any)({ directory: dir })
@@ -82,10 +108,24 @@ describe("V1 adapter", () => {
       { type: "tool.execute.before", tool: "bash" },
       { type: "tool.execute.after", tool: "bash" },
     ])
+    await hooks.dispose()
   })
 })
 
 describe("TUI entrypoint", () => {
+  test("V1 registers a palette command without the deprecated command API", async () => {
+    const messages: string[] = []
+    await tui.tui({
+      keymap: { registerLayer({ commands }) {
+        expect(commands.map(c => c.slashName)).toEqual(["visualizer"])
+        commands[0].run()
+        return () => {}
+      } },
+      ui: { toast: ({ message }) => { messages.push(message) } },
+    })
+    expect(messages).toEqual(["Visualizer: http://localhost:5173"])
+  })
+
   test("satisfies the V2 TUI definition contract (object with id + setup)", () => {
     expect(typeof tui).toBe("object")
     expect(typeof tui.id).toBe("string")
@@ -98,13 +138,18 @@ describe("TUI entrypoint", () => {
     let commands: any[] = []
     const api = {
       keymap: {
-        layer: (factory: () => { commands?: any[] }) => void (commands = [...(factory().commands ?? [])]),
+        layer: (factory: () => { mode: string; commands: any[] }) => {
+          const layer = factory()
+          expect(layer.mode).toBe("global")
+          commands = layer.commands
+        },
       },
       ui: { toast: { show: ({ message }: { message: string }) => void messages.push(message) } },
     }
 
     await tui.setup(api as any)
 
+    expect(commands[0].palette).toBe(true)
     expect(commands.map((c) => c.slash?.name)).toEqual(["visualizer"])
     commands[0].run()
     expect(messages).toEqual(["Visualizer: http://localhost:5173"])

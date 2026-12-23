@@ -13,8 +13,13 @@ describe("mapV2Event", () => {
   test("maps session.idle", () => {
     expect(mapV2Event({ type: "session.idle" })).toEqual({ type: "session.idle" })
   })
-  test.each(["session.execution.failed", "session.step.failed"])("maps %s to session.error", (type) => {
-    expect(mapV2Event({ type })).toEqual({ type: "session.error" })
+  test("distinguishes a terminal failure from a failed step", () => {
+    expect(mapV2Event({ type: "session.execution.failed" })).toEqual({ type: "session.error", payload: { terminal: true } })
+    expect(mapV2Event({ type: "session.step.failed" })).toEqual({ type: "session.error" })
+  })
+  test.each(["succeeded", "interrupted"])("maps a 2.6.7 execution that %s without status events", (result) => {
+    expect(mapV2Event({ type: "session.execution.started" })).toEqual({ type: "session.status", payload: { status: { type: "busy" } } })
+    expect(mapV2Event({ type: "session.execution." + result })).toEqual({ type: "session.idle" })
   })
   test("ignores events the frontend does not use", () => {
     expect(mapV2Event({ type: "session.text.delta" })).toBeUndefined()
@@ -45,10 +50,28 @@ describe("startVisualizer", () => {
     viz.dispose()
   })
 
-  test("sendEvent is a no-op before the connection is open", () => {
+  test.each(["busy", "idle"])("only the latest %s state follows registration on a delayed connection", async (status) => {
     const viz = startVisualizer({ directory: tempDir(), startServer: () => true })
-    expect(() => viz.sendEvent("session.idle")).not.toThrow()
+    const ws = FakeWebSocket.instances[0]
+    viz.sendEvent("session.status", { status: { type: "busy" } })
+    viz.sendEvent("tool.execute.before", { tool: "read" })
+    if (status === "idle") viz.sendEvent("session.idle")
+    expect(ws.sent).toHaveLength(0)
+    await tick()
+    expect(ws.sent).toHaveLength(2)
+    expect(ws.sent[0].type).toBe("register")
+    expect(ws.sent[1].event).toEqual(status === "idle" ? { type: "session.idle" } : { type: "session.status", status: { type: "busy" } })
     viz.dispose()
+  })
+
+  test("dispose during handshake closes the pending socket and discards its events", async () => {
+    const viz = startVisualizer({ directory: tempDir(), startServer: () => true })
+    const ws = FakeWebSocket.instances[0]
+    viz.sendEvent("session.idle")
+    viz.dispose()
+    expect(ws.closed).toBe(true)
+    await tick()
+    expect(ws.sent).toEqual([])
   })
 
   test("a throwing startServer does not break startup and is logged", async () => {
@@ -81,11 +104,14 @@ describe("startVisualizer", () => {
     let starts = 0
     const viz = startVisualizer({ directory: tempDir(), startServer: () => (++starts, true) })
     await tick()
-    FakeWebSocket.instances[0].close()
+    viz.sendEvent("session.status", { status: { type: "busy" } })
+    FakeWebSocket.instances[0].onerror?.()
+    FakeWebSocket.instances[0].onclose?.()
     await tick(1800)
     expect(starts).toBe(2)
     expect(FakeWebSocket.instances.length).toBe(2)
     expect(FakeWebSocket.instances[1].sent[0].type).toBe("register")
+    expect(FakeWebSocket.instances[1].sent[1].event.status.type).toBe("busy")
     viz.dispose()
   })
 })

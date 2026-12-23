@@ -309,11 +309,12 @@ function removeAgent(instanceId) {
 }
 
 function assignAgentWork(a) {
+  a.finishAfterError = false
   if (a.state === "working" || a.state === "sitting" || a.state === "error") return
   if (a.state === "walking_to_desk") return
 
-  // If still walking to rest area, defer work assignment
-  if (a.state === "walking" && a.goalState === "rest_area") {
+  // A state snapshot can arrive before the first frame of the fade-in.
+  if (a.state === "spawning" || (a.state === "walking" && a.goalState === "rest_area")) {
     a.pendingWork = true
     return
   }
@@ -341,6 +342,24 @@ function assignAgentWork(a) {
   a.pathIndex = 0
   a.pathProgress = 0
   console.log(`[viz] Agent ${a.id} walking to desk ${a.deskIndex}`)
+}
+
+function finishAgentWork(a) {
+  a.pendingWork = false
+  a.finishAfterError = false
+  if (a.state === "working" || a.state === "error" || a.state === "sitting") {
+    a.state = "standing"
+    a.animFrame = SKINS[a.skinId].anims.sit.frames - 1
+    a.animTimer = 0
+  } else if (a.state === "walking_to_desk") {
+    a.deskIndex = -1
+    const rest = randomRestPos()
+    a.state = "walking"
+    a.goalState = "rest_area"
+    a.path = findPath(a.x, a.y, rest.x, rest.y, false, true)
+    a.pathIndex = 0
+    a.pathProgress = 0
+  }
 }
 
 function assignAgentCoffee(a) {
@@ -471,7 +490,8 @@ function updateAgent(a, dt) {
         a.animFrame++
         if (a.animFrame >= errDef.frames) {
           a.animFrame = 0; a.animTimer = 0
-          a.state = "working"
+          if (a.finishAfterError) finishAgentWork(a)
+          else a.state = "working"
         }
       }
       break
@@ -791,52 +811,23 @@ function connect() {
         switch (evt.type) {
           case "session.status": {
             const st = evt.status?.type || evt.status
-            if (st === "busy") assignAgentWork(a)
-            else if (st === "retry") assignAgentWork(a)
-            else {
-              // idle: finish work, go to coffee
-              if (a.state === "working" || a.state === "error" || a.state === "sitting") {
-                a.state = "standing"
-                a.animFrame = SKINS[a.skinId].anims["sit"].frames - 1
-                a.animTimer = 0
-              } else if (a.state === "walking_to_desk") {
-                if (a.deskIndex >= 0) a.deskIndex = -1
-                const restPos = randomRestPos()
-                a.state = "walking"
-                a.goalState = "rest_area"
-                a.path = findPath(a.x, a.y, restPos.x, restPos.y, false, true)
-                a.pathIndex = 0
-                a.pathProgress = 0
-              } else if (a.state === "rest_area" || a.state === "coffee" || a.state === "walking" || a.state === "walking_to_exit") {
-                // Already doing something, don't interrupt
-              } else if (a.state !== "walking_to_coffee" && a.state !== "standing" && a.state !== "exiting" && a.state !== "spawning") {
-                assignAgentCoffee(a)
-              }
-            }
+            if (st === "busy" || st === "retry") assignAgentWork(a)
+            else if (st === "idle") finishAgentWork(a)
             break
           }
           case "session.idle":
-            if (a.state === "working" || a.state === "error" || a.state === "sitting") {
-              a.state = "standing"
-              a.animFrame = SKINS[a.skinId].anims["sit"].frames - 1
-              a.animTimer = 0
-            } else if (a.state === "walking_to_desk") {
-              if (a.deskIndex >= 0) a.deskIndex = -1
-              const restPos = randomRestPos()
-              a.state = "walking"
-              a.goalState = "rest_area"
-              a.path = findPath(a.x, a.y, restPos.x, restPos.y, false, true)
-              a.pathIndex = 0
-              a.pathProgress = 0
-            } else if (a.state !== "walking_to_coffee" && a.state !== "walking" && a.state !== "coffee" && a.state !== "standing" && a.state !== "exiting" && a.state !== "spawning" && a.state !== "walking_to_exit") {
-              assignAgentCoffee(a)
-            }
+            if (a.state === "rest_area") assignAgentCoffee(a)
+            finishAgentWork(a)
             break
           case "session.error":
-            if (a.state === "working") {
+            if (a.state === "working" && SKINS[a.skinId].anims.error) {
               a.state = "error"
               a.animFrame = 0
               a.animTimer = 0
+            }
+            if (evt.terminal) {
+              if (a.state === "error") a.finishAfterError = true
+              else finishAgentWork(a)
             }
             break
           case "tool.execute.after":

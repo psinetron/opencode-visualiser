@@ -17,7 +17,7 @@ export interface VisualizerOptions {
 }
 
 export interface Visualizer {
-  /** Sends an event to the frontend. No-op while disconnected. */
+  /** Sends events immediately and keeps the latest session state across disconnects. */
   sendEvent(eventType: string, payload?: Record<string, unknown>): void
   /** Disconnects and cancels all pending retries/reconnects. Safe to call more than once. */
   dispose(): void
@@ -49,8 +49,10 @@ export function startVisualizer({ directory, startServer }: VisualizerOptions): 
   const logPath = join(directory, ".opencode", "ocv-debug.log")
 
   let disposed = false
-  let ws: WebSocket | null = null
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let socket: WebSocket | null = null
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let connectTimeout: ReturnType<typeof setTimeout> | undefined
+  let lastState: string | undefined
 
   const log = (msg: string) => {
     try {
@@ -58,95 +60,80 @@ export function startVisualizer({ directory, startServer }: VisualizerOptions): 
     } catch {}
   }
 
-  const tryStartServer = (): boolean => {
+  // A single retry path covers both failed handshakes and leader changes.
+  function retry() {
+    if (disposed || reconnectTimer) return
+    reconnectTimer = setTimeout(connect, 1000 + Math.floor(Math.random() * 500))
+  }
+
+  function disconnect() {
+    clearTimeout(connectTimeout)
+    const previous = socket
+    socket = null
+    try { previous?.close() } catch {}
+  }
+
+  function send(message: string) {
+    if (socket?.readyState !== WebSocket.OPEN) return
     try {
-      const ok = startServer()
-      log(ok ? `[plugin] Server running on port ${SERVER_PORT}` : `[plugin] Server not started (port ${SERVER_PORT} in use — another instance is the leader)`)
-      return ok
-    } catch (e) {
-      log(`[plugin] Failed to start server: ${e}`)
-      return false
+      socket.send(message)
+    } catch {
+      disconnect()
+      retry()
     }
   }
 
-  const connectToServer = (): Promise<void> =>
-    new Promise((resolve, reject) => {
-      const socket = new WebSocket(`ws://localhost:${SERVER_PORT}`)
-
-      const timeout = setTimeout(() => {
-        socket.close()
-        reject(new Error("Connection timeout"))
-      }, 3000)
-
-      socket.onopen = () => {
-        clearTimeout(timeout)
-        if (disposed) {
-          socket.close()
-          return reject(new Error("Disposed"))
-        }
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = null
-        }
-        ws = socket
-        socket.send(JSON.stringify({ type: "register", instanceId, cwd: directory, skin }))
-        resolve()
-      }
-
-      socket.onerror = () => {
-        clearTimeout(timeout)
-        socket.close()
-        reject(new Error("Connection failed"))
-      }
-
-      socket.onclose = () => {
-        clearTimeout(timeout)
-        if (ws === socket) ws = null
-        if (disposed || reconnectTimer) return
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null
-          if (disposed) return
-          // Leader election: the previous server may have died. Each surviving instance tries to bind
-          // the port; only one wins (the rest get EADDRINUSE and stay clients). Random jitter reduces
-          // the thundering-herd window when many instances detect the disconnect simultaneously.
-          setTimeout(() => {
-            if (disposed) return
-            tryStartServer()
-            connectToServer().catch(() => {})
-          }, Math.floor(Math.random() * 500))
-        }, 1000)
-      }
-
-      socket.onmessage = () => {}
-    })
-
-  tryStartServer()
-  void (async () => {
-    for (let i = 0; i < 20 && !disposed; i++) {
-      try {
-        await connectToServer()
-        log(`[plugin] Connected to server on attempt ${i + 1}`)
-        return
-      } catch (e) {
-        if (i === 19) log(`[plugin] Failed to connect after 20 attempts: ${e} — is the daemon running on ws://localhost:${SERVER_PORT}?`)
-        await new Promise((r) => setTimeout(r, 300))
-      }
+  function connect() {
+    reconnectTimer = undefined
+    if (disposed) return
+    try {
+      if (startServer()) log(`[plugin] Server running on port ${SERVER_PORT}`)
+    } catch (e) {
+      log(`[plugin] Failed to start server: ${e}`)
     }
-  })()
 
+    let current: WebSocket
+    try {
+      current = new WebSocket(`ws://localhost:${SERVER_PORT}`)
+    } catch {
+      retry()
+      return
+    }
+
+    socket = current
+    const onDisconnect = () => {
+      if (current !== socket) return
+      disconnect()
+      retry()
+    }
+    connectTimeout = setTimeout(onDisconnect, 3000)
+    current.onclose = onDisconnect
+    current.onerror = onDisconnect
+    current.onopen = () => {
+      if (current !== socket) return
+      clearTimeout(connectTimeout)
+      send(JSON.stringify({ type: "register", instanceId, cwd: directory, skin }))
+      if (lastState) send(lastState)
+      log("[plugin] Connected to server")
+    }
+  }
+
+  connect()
   return {
     sendEvent(eventType, payload = {}) {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return
-      ws.send(JSON.stringify({ type: "event", instanceId, event: { type: eventType, ...payload } }))
+      if (disposed) return
+      const state = eventType === "session.status" || eventType === "session.idle" || eventType === "session.error"
+      if (!state && socket?.readyState !== WebSocket.OPEN) return
+      const message = JSON.stringify({ type: "event", instanceId, event: { type: eventType, ...payload } })
+      // One snapshot per visualizer instead of a backlog of stale transitions or tool payloads.
+      if (state) lastState = message
+      send(message)
     },
     dispose() {
       disposed = true
-      if (reconnectTimer) clearTimeout(reconnectTimer)
-      reconnectTimer = null
-      try {
-        ws?.close()
-      } catch {}
-      ws = null
+      clearTimeout(reconnectTimer)
+      lastState = undefined
+      disconnect()
     },
   }
 }
@@ -158,11 +145,17 @@ export function startVisualizer({ directory, startServer }: VisualizerOptions): 
  */
 export function mapV2Event(event: { type: string; data?: { status?: unknown } }): { type: string; payload?: Record<string, unknown> } | undefined {
   switch (event.type) {
+    // OpenCode 2.6.7 can emit only execution events for a complete turn.
+    case "session.execution.started":
+      return { type: "session.status", payload: { status: { type: "busy" } } }
     case "session.status":
       return { type: "session.status", payload: { status: event.data?.status } }
+    case "session.execution.succeeded":
+    case "session.execution.interrupted":
     case "session.idle":
       return { type: "session.idle" }
     case "session.execution.failed":
+      return { type: "session.error", payload: { terminal: true } }
     case "session.step.failed":
       return { type: "session.error" }
     default:
