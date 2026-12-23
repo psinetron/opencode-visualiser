@@ -9,5 +9,5 @@
     "lib": ["ES2022", "DOM"],
     "types": ["node", "bun-types"]
   },
-  "include": ["index.ts", "core.ts", "tui.ts", "visualizer/*.ts", "test/**/*.ts"]
+  "include": ["index.ts", "core.ts", "tui.ts", "visualizer/*.ts", "test/**/*.ts", "scripts/*.ts"]
 }

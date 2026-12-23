@@ -32,6 +32,8 @@
     "url": "https://github.com/psinetron/opencode-visualiser.git"
   },
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "test:smoke": "bun scripts/smoke.ts",
+    "typecheck": "tsc --noEmit"
   }
 }
