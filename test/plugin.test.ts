@@ -1,12 +1,17 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { FakeWebSocket, installFakeWebSocket, tempDir, tick } from "./helpers"
 
-// Never bind the real port 5173 (a live OpenCode may own it).
-mock.module("../visualizer/ocv-server", () => ({ startServer: () => true }))
-const plugin = (await import("../index")).default
-const tui = (await import("../tui")).default
+import * as host from "../visualizer/ocv-server"
+import * as discovery from "../visualizer/discovery"
+import plugin from "../index"
+import tui from "../tui"
 
-beforeEach(installFakeWebSocket)
+beforeEach(() => {
+  installFakeWebSocket()
+  spyOn(host, "startServer").mockResolvedValue(5174)
+  spyOn(discovery, "discoverServer").mockResolvedValue(5174)
+})
+afterEach(() => mock.restore())
 
 const eventsSent = () => FakeWebSocket.instances.flatMap((w) => w.sent).filter((m) => m.type === "event").map((m) => m.event)
 
@@ -115,15 +120,31 @@ describe("V1 adapter", () => {
 describe("TUI entrypoint", () => {
   test("V1 registers a palette command without the deprecated command API", async () => {
     const messages: string[] = []
+    let run!: () => void
     await tui.tui({
       keymap: { registerLayer({ commands }) {
         expect(commands.map(c => c.slashName)).toEqual(["visualizer"])
-        commands[0].run()
+        run = commands[0].run
         return () => {}
       } },
       ui: { toast: ({ message }) => { messages.push(message) } },
     })
-    expect(messages).toEqual(["Visualizer: http://localhost:5173"])
+    await run()
+    expect(messages).toEqual(["Visualizer: http://127.0.0.1:5174"])
+  })
+
+  test("reports a missing server or invalid port instead of guessing the URL", async () => {
+    const lookup = spyOn(discovery, "discoverServer")
+    lookup.mockResolvedValueOnce(null).mockRejectedValueOnce(new RangeError("bad port"))
+    let run!: () => void
+    const variants: unknown[] = []
+    await tui.tui({
+      keymap: { registerLayer(layer) { run = layer.commands[0].run; return () => {} } },
+      ui: { toast: message => { variants.push(message.variant) } },
+    })
+    await run()
+    await run()
+    expect(variants).toEqual(["warning", "error"])
   })
 
   test("satisfies the V2 TUI definition contract (object with id + setup)", () => {
@@ -151,8 +172,8 @@ describe("TUI entrypoint", () => {
 
     expect(commands[0].palette).toBe(true)
     expect(commands.map((c) => c.slash?.name)).toEqual(["visualizer"])
-    commands[0].run()
-    expect(messages).toEqual(["Visualizer: http://localhost:5173"])
+    await commands[0].run()
+    expect(messages).toEqual(["Visualizer: http://127.0.0.1:5174"])
   })
 
   test("exposes the V1 tui() entrypoint that registers the same command", async () => {
@@ -166,7 +187,7 @@ describe("TUI entrypoint", () => {
     await (tui as any).tui(api)
 
     expect(commands.map((c) => c.slash?.name)).toEqual(["visualizer"])
-    commands[0].onSelect()
-    expect(messages).toEqual(["Visualizer: http://localhost:5173"])
+    await commands[0].onSelect()
+    expect(messages).toEqual(["Visualizer: http://127.0.0.1:5174"])
   })
 })

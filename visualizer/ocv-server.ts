@@ -4,7 +4,7 @@ import { join } from "path"
 import { existsSync } from "fs"
 import { platform } from "os"
 
-const SERVER_PORT = 5173
+import { candidatePorts, discoverServer, HEALTH_ID, HEALTH_PATH, visualizerUrl } from "./discovery"
 
 interface PluginClient {
   instanceId: string
@@ -44,10 +44,10 @@ function trySpawn(cmd: string[], label: string): boolean {
 
 let browserLaunched = false
 
-function openBrowser() {
+function openBrowser(port: number) {
   if (browserLaunched) return
   browserLaunched = true
-  const url = `http://localhost:${SERVER_PORT}`
+  const url = visualizerUrl(port)
   const os = platform()
 
   setTimeout(() => {
@@ -102,106 +102,130 @@ function resetShutdownTimer() {
 
 const VISUALIZER_DIR = join(import.meta.dir)
 
-export function startServer(): boolean {
-  if (server) return true
-  try {
-    server = Bun.serve<undefined>({
-      port: SERVER_PORT,
-      hostname: "127.0.0.1",
-      async fetch(req) {
-        if (server!.upgrade(req)) return
-        try {
-          const url = new URL(req.url)
-          const pathname = url.pathname === "/" ? "/index.html" : url.pathname
-          const filePath = join(VISUALIZER_DIR, pathname)
-          if (existsSync(filePath)) {
-            return new Response(Bun.file(filePath), {
-              headers: { "Cache-Control": "no-store, no-cache, must-revalidate" },
-            })
-          }
-          return new Response("Not found", { status: 404 })
-        } catch {
-          return new Response("<h1>Server error</h1>", {
-            headers: { "Content-Type": "text/html" },
-            status: 500,
-          })
-        }
-      },
-      websocket: {
-        open(_ws) {},
-        message(ws, message) {
-          let data: Record<string, unknown>
-          try { data = JSON.parse(message as string) } catch { return }
+let starting: Promise<number> | null = null
 
-          switch (data.type) {
-            case "register": {
-              const id = data.instanceId as string
-              pluginClients.set(id, {
-                instanceId: id,
-                ws,
-                cwd: (data.cwd as string) || "",
-                skin: (data.skin as string) || "",
-                connectedAt: Date.now(),
-              })
-              broadcast({ type: "instance.added", instanceId: id, cwd: data.cwd, skin: data.skin })
-              ws.send(JSON.stringify({ type: "registered" }))
-              openBrowser()
-              resetShutdownTimer()
-              break
-            }
-            case "frontend.register": {
-              frontendClients.add({ ws })
-              const instances = [...pluginClients.values()].map((c) => ({
-                instanceId: c.instanceId,
-                cwd: c.cwd,
-                skin: c.skin,
-              }))
-              ws.send(JSON.stringify({ type: "state.sync", instances }))
-              // Browser startup and sprite loading can finish after the first busy event.
-              for (const { instanceId, state } of pluginClients.values()) {
-                if (state) ws.send(JSON.stringify({ type: "instance.event", instanceId, event: state }))
-              }
-              break
-            }
-            case "event": {
-              const client = pluginClients.get(data.instanceId as string)
-              if (!client || client.ws !== ws) return
-              const event = data.event as Record<string, unknown>
-              if (event?.type === "session.status" || event?.type === "session.idle" || event?.type === "session.error") {
-                client.state = event
-              }
-              broadcast({ type: "instance.event", instanceId: client.instanceId, event })
-              break
-            }
-          }
-        },
-        close(ws) {
-          for (const [id, client] of pluginClients) {
-            if (client.ws === ws) {
-              pluginClients.delete(id)
-              broadcast({ type: "instance.removed", instanceId: id })
-              break
-            }
-          }
-          for (const client of frontendClients) {
-            if (client.ws === ws) {
-              frontendClients.delete(client)
-              break
-            }
-          }
-          resetShutdownTimer()
-        },
-      },
-    })
+export function startServer(previousPort?: number): Promise<number> {
+  if (server) return Promise.resolve(server.port!)
+  if (!starting) starting = startServerOnce(previousPort).finally(() => { starting = null })
+  return starting
+}
 
+async function startServerOnce(previousPort?: number): Promise<number> {
+  const ports = candidatePorts()
+  const existing = await discoverServer(ports)
+  if (existing !== null) return existing
+
+  // Keep the open browser connected after a leader change, even if a lower port is now free.
+  const order = previousPort !== undefined && ports.includes(previousPort)
+    ? [previousPort, ...ports.filter(port => port !== previousPort)]
+    : ports
+  for (const port of order) {
+    try {
+      server = listen(port)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error
+      // Another process may have won this port between discovery and bind.
+      if (await discoverServer([port]) !== null) return port
+      continue
+    }
     // Setup can be cancelled before the first WebSocket registers.
     if (!isStandalone) resetShutdownTimer()
-    serverLog(`[ocv-server] Listening on http://localhost:${SERVER_PORT}`)
-    return true
-  } catch (e) {
-    serverLog(`[ocv-server] Failed to start server on port ${SERVER_PORT}: ${e}`)
-    return false
+    serverLog(`[ocv-server] Listening on ${visualizerUrl(port)}`)
+    return port
   }
+  throw new Error(`No available visualizer port in ${ports[0]}–${ports.at(-1)}`)
+}
+
+function listen(port: number) {
+  return Bun.serve<undefined>({
+    port,
+    hostname: "127.0.0.1",
+    fetch(req, host) {
+      const url = new URL(req.url)
+      if (url.pathname === HEALTH_PATH) return new Response(HEALTH_ID, { headers: { "Cache-Control": "no-store" } })
+      if (host.upgrade(req)) return
+      try {
+        const pathname = url.pathname === "/" ? "/index.html" : url.pathname
+        const filePath = join(VISUALIZER_DIR, pathname)
+        if (existsSync(filePath)) {
+          return new Response(Bun.file(filePath), {
+            headers: { "Cache-Control": "no-store, no-cache, must-revalidate" },
+          })
+        }
+        return new Response("Not found", { status: 404 })
+      } catch {
+        return new Response("<h1>Server error</h1>", {
+          headers: { "Content-Type": "text/html" },
+          status: 500,
+        })
+      }
+    },
+    websocket: {
+      open(_ws) {},
+      message(ws, message) {
+        let data: Record<string, unknown>
+        try { data = JSON.parse(message as string) } catch { return }
+
+        switch (data.type) {
+          case "register": {
+            const id = data.instanceId as string
+            pluginClients.set(id, {
+              instanceId: id,
+              ws,
+              cwd: (data.cwd as string) || "",
+              skin: (data.skin as string) || "",
+              connectedAt: Date.now(),
+            })
+            broadcast({ type: "instance.added", instanceId: id, cwd: data.cwd, skin: data.skin })
+            ws.send(JSON.stringify({ type: "registered" }))
+            openBrowser(port)
+            resetShutdownTimer()
+            break
+          }
+          case "frontend.register": {
+            frontendClients.add({ ws })
+            const instances = [...pluginClients.values()].map((c) => ({
+              instanceId: c.instanceId,
+              cwd: c.cwd,
+              skin: c.skin,
+            }))
+            ws.send(JSON.stringify({ type: "state.sync", instances }))
+            // Browser startup and sprite loading can finish after the first busy event.
+            for (const { instanceId, state } of pluginClients.values()) {
+              if (state) ws.send(JSON.stringify({ type: "instance.event", instanceId, event: state }))
+            }
+            break
+          }
+          case "event": {
+            const client = pluginClients.get(data.instanceId as string)
+            if (!client || client.ws !== ws) return
+            const event = data.event as Record<string, unknown>
+            if (event?.type === "session.status" || event?.type === "session.idle" || event?.type === "session.error") {
+              client.state = event
+            }
+            broadcast({ type: "instance.event", instanceId: client.instanceId, event })
+            break
+          }
+        }
+      },
+      close(ws) {
+        for (const [id, client] of pluginClients) {
+          if (client.ws === ws) {
+            pluginClients.delete(id)
+            broadcast({ type: "instance.removed", instanceId: id })
+            break
+          }
+        }
+        for (const client of frontendClients) {
+          if (client.ws === ws) {
+            frontendClients.delete(client)
+            break
+          }
+        }
+        resetShutdownTimer()
+      },
+    },
+  })
 }
 
 // Detect if running standalone (bun ocv-server.ts) vs imported
@@ -212,8 +236,10 @@ function serverLog(msg: string) {
 }
 
 if (isStandalone) {
-  if (!startServer()) {
-    console.error(`[ocv-server] Port ${SERVER_PORT} may already be in use`)
-    process.exit(1)
-  }
+  startServer().then(port => {
+    if (!server) serverLog(`[ocv-server] Reusing ${visualizerUrl(port)}`)
+  }).catch((error) => {
+    console.error(`[ocv-server] ${error}`)
+    process.exitCode = 1
+  })
 }

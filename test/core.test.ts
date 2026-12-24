@@ -39,10 +39,10 @@ describe("resolveSkin", () => {
 describe("startVisualizer", () => {
   test("registers with directory and skin, then forwards events", async () => {
     const dir = tempDir()
-    const viz = startVisualizer({ directory: dir, startServer: () => true })
+    const viz = startVisualizer({ directory: dir, startServer: async () => 5174 })
     await tick()
     const ws = FakeWebSocket.instances[0]
-    expect(ws.url).toBe("ws://localhost:5173")
+    expect(ws.url).toBe("ws://127.0.0.1:5174")
     expect(ws.sent[0]).toMatchObject({ type: "register", cwd: dir, skin: resolveSkin(dir) })
 
     viz.sendEvent("tool.execute.before", { tool: "grep" })
@@ -51,7 +51,8 @@ describe("startVisualizer", () => {
   })
 
   test.each(["busy", "idle"])("only the latest %s state follows registration on a delayed connection", async (status) => {
-    const viz = startVisualizer({ directory: tempDir(), startServer: () => true })
+    const viz = startVisualizer({ directory: tempDir(), startServer: async () => 5174 })
+    await Promise.resolve()
     const ws = FakeWebSocket.instances[0]
     viz.sendEvent("session.status", { status: { type: "busy" } })
     viz.sendEvent("tool.execute.before", { tool: "read" })
@@ -65,7 +66,8 @@ describe("startVisualizer", () => {
   })
 
   test("dispose during handshake closes the pending socket and discards its events", async () => {
-    const viz = startVisualizer({ directory: tempDir(), startServer: () => true })
+    const viz = startVisualizer({ directory: tempDir(), startServer: async () => 5174 })
+    await Promise.resolve()
     const ws = FakeWebSocket.instances[0]
     viz.sendEvent("session.idle")
     viz.dispose()
@@ -83,14 +85,54 @@ describe("startVisualizer", () => {
       },
     })
     await tick()
-    expect(FakeWebSocket.instances.length).toBe(1)
+    expect(FakeWebSocket.instances.length).toBe(0)
     expect(existsSync(join(dir, ".opencode", "ocv-debug.log"))).toBe(true)
     expect(readFileSync(join(dir, ".opencode", "ocv-debug.log"), "utf-8")).toContain("Failed to start server: Error: boom")
     viz.dispose()
   })
 
+  test("events are buffered during discovery without blocking startup", async () => {
+    const port = Promise.withResolvers<number>()
+    const viz = startVisualizer({ directory: tempDir(), startServer: () => port.promise })
+    viz.sendEvent("session.status", { status: { type: "busy" } })
+    viz.sendEvent("session.idle")
+    expect(FakeWebSocket.instances).toHaveLength(0)
+    port.resolve(6201)
+    await tick()
+    expect(FakeWebSocket.instances[0].url).toBe("ws://127.0.0.1:6201")
+    expect(FakeWebSocket.instances[0].sent.map(m => m.event?.type ?? m.type)).toEqual(["register", "session.idle"])
+    viz.dispose()
+  })
+
+  test("dispose during discovery never opens a socket", async () => {
+    const port = Promise.withResolvers<number>()
+    const viz = startVisualizer({ directory: tempDir(), startServer: () => port.promise })
+    viz.dispose()
+    port.resolve(6200)
+    await tick()
+    expect(FakeWebSocket.instances).toHaveLength(0)
+  })
+
+  test("invalid configuration stops immediately and transient bind failures recover", async () => {
+    let invalidCalls = 0, attempts = 0
+    const invalid = startVisualizer({ directory: tempDir(), startServer: async () => {
+      invalidCalls++
+      throw new RangeError("invalid port")
+    } })
+    const recovering = startVisualizer({ directory: tempDir(), startServer: async () => {
+      if (++attempts === 1) throw new Error("ports unavailable")
+      return 6202
+    } })
+    await tick(1800)
+    expect(invalidCalls).toBe(1)
+    expect(attempts).toBe(2)
+    expect(FakeWebSocket.instances.map(ws => ws.url)).toEqual(["ws://127.0.0.1:6202"])
+    invalid.dispose()
+    recovering.dispose()
+  })
+
   test("dispose closes the socket and prevents reconnects", async () => {
-    const viz = startVisualizer({ directory: tempDir(), startServer: () => true })
+    const viz = startVisualizer({ directory: tempDir(), startServer: async () => 5174 })
     await tick()
     const ws = FakeWebSocket.instances[0]
     viz.dispose()
@@ -101,14 +143,18 @@ describe("startVisualizer", () => {
   })
 
   test("reconnects (and retries leader election) after an unexpected close", async () => {
-    let starts = 0
-    const viz = startVisualizer({ directory: tempDir(), startServer: () => (++starts, true) })
+    const ports: (number | undefined)[] = []
+    const viz = startVisualizer({ directory: tempDir(), startServer: async (previousPort) => {
+      ports.push(previousPort)
+      return ports.length === 1 ? 5174 : 5175
+    } })
     await tick()
     viz.sendEvent("session.status", { status: { type: "busy" } })
     FakeWebSocket.instances[0].onerror?.()
     FakeWebSocket.instances[0].onclose?.()
     await tick(1800)
-    expect(starts).toBe(2)
+    expect(ports).toEqual([undefined, 5174])
+    expect(FakeWebSocket.instances[1].url).toBe("ws://127.0.0.1:5175")
     expect(FakeWebSocket.instances.length).toBe(2)
     expect(FakeWebSocket.instances[1].sent[0].type).toBe("register")
     expect(FakeWebSocket.instances[1].sent[1].event.status.type).toBe("busy")

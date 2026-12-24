@@ -23,7 +23,10 @@ best-effort basis; no response deadline is guaranteed.
 ## Local Data and Network Access
 
 The plugin runs inside OpenCode and starts an HTTP/WebSocket server bound to
-`127.0.0.1:5173`. It sends the project working directory, selected skin, and
+`127.0.0.1` only. Discovery checks a health endpoint on up to 20 consecutive
+loopback ports starting at `5173` or `OPENCODE_VISUALIZER_PORT`. These requests
+contain no project data and do not follow redirects. The health marker identifies
+the app but does not authenticate it. The plugin sends the project working directory, selected skin, and
 selected OpenCode event payloads to the local visualizer. It stores skin
 preferences in `.opencode/viz-skin.json` and diagnostic logs in
 `.opencode/ocv-debug.log`.
